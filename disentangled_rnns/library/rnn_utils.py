@@ -1173,7 +1173,7 @@ def train_network(
     if step % log_losses_every == 0 or step == n_steps - 1:
       if nan_in_dict(params):
         raise ValueError('NaN in params')
-      if np.isnan(loss):
+      if np.isnan(loss):  # pyrefly: ignore[no-matching-overload]
         raise ValueError('NaN in loss')
       if loss > 1e50:  # pyrefly: ignore[unsupported-operation]
         raise ValueError('Loss is too large')

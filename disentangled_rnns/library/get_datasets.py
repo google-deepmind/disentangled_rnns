@@ -285,7 +285,7 @@ def get_actor_critic_dataset(
     np_rng_seed: float = 0,
 ) -> rnn_utils.DatasetRNNCategorical:
   """Generates synthetic dataset from Actor-Critic agent."""
-  np.random.seed(np_rng_seed)
+  np.random.seed(np_rng_seed)  # pyrefly: ignore[bad-argument-type]
   agent = two_armed_bandits.AgentLeakyActorCritic(
       alpha_critic=alpha_critic,
       alpha_actor_learn=alpha_actor_learn,
