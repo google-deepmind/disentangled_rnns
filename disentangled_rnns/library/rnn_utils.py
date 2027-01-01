@@ -396,17 +396,20 @@ class DatasetRNNCategoricalWithActionMasks(DatasetRNNCategorical):
     # output targets, except when the target is negative (which indicates a
     # masked timestep). The valid actions masks should never indicate that a
     # true, non-negative action is not valid.
-    timestep_indices, episode_indices = np.indices(
-        (self._n_timesteps, self._n_episodes)
-    )
-    ys_indices = ys[:, :, 0]
-    mask_at_ys = valid_actions_masks[
-        timestep_indices, episode_indices, ys_indices
-    ]
-    # We only care about cases where ys is non-negative.
+    ys_indices = self._ys[:, :, 0]
     non_negative_ys_mask = ys_indices >= 0
+    if np.any(ys_indices[non_negative_ys_mask] >= self.n_classes):
+      raise ValueError(
+          f'Non-negative output targets must be < n_classes ({self.n_classes}).'
+      )
+    timestep_indices, episode_indices = np.nonzero(non_negative_ys_mask)
+    mask_at_ys = valid_actions_masks[
+        timestep_indices,
+        episode_indices,
+        ys_indices[timestep_indices, episode_indices],
+    ]
 
-    if np.any(~mask_at_ys & non_negative_ys_mask):
+    if np.any(~mask_at_ys):
       raise ValueError(
           'Valid actions masks must have True for all non-negative output'
           ' targets.'
@@ -665,6 +668,10 @@ def categorical_neg_log_likelihood(
   """
   # Mask any errors for which label is negative
   mask = jnp.logical_not(labels < 0)
+  if valid_actions_masks is not None:
+    # Avoid all-False masks on masked timesteps (labels < 0), which would
+    # produce NaN in log_softmax and propagate NaN gradients through jnp.where.
+    valid_actions_masks = jnp.where(mask, valid_actions_masks, True)
   log_probs = jax.nn.log_softmax(output_logits, where=valid_actions_masks)
   if labels.shape[2] != 1:
     raise ValueError(
@@ -674,7 +681,7 @@ def categorical_neg_log_likelihood(
   one_hot_labels = jax.nn.one_hot(
       labels[:, :, 0], num_classes=output_logits.shape[-1]
   )
-  log_liks = one_hot_labels * log_probs
+  log_liks = jnp.where(one_hot_labels > 0, log_probs, 0.0)
   masked_log_liks = jnp.where(mask, log_liks, 0.0)
   loss = -jnp.sum(masked_log_liks)
   n_unmasked_samples = jnp.sum(mask)
@@ -787,7 +794,9 @@ def normalized_likelihood_and_mse(
 
 
 def normalized_likelihood(
-    labels: np.ndarray, output_logits: np.ndarray
+    labels: np.ndarray,
+    output_logits: np.ndarray,
+    valid_actions_masks: np.ndarray | None = None,
 ) -> float:
   """Computes the normalized likelihood (geometric mean of probabilities).
 
@@ -796,12 +805,14 @@ def normalized_likelihood(
       categorical labels. Negative values are treated as masked.
     output_logits: An array of shape (n_timesteps, n_episodes, n_classes)
       containing the logits output by the network.
+    valid_actions_masks: Optional boolean mask of shape
+      (n_timesteps, n_episodes, n_classes) for valid actions.
 
   Returns:
     The normalized likelihood.
   """
   total_nll, n_unmasked_samples = categorical_neg_log_likelihood(
-      labels, output_logits
+      labels, output_logits, valid_actions_masks=valid_actions_masks
   )
   normlik = np.exp((-1 * total_nll) / (n_unmasked_samples))
   return normlik
@@ -1063,7 +1074,9 @@ def train_network(
     output_logits = model_output[:, :, :-1]
     penalty = compute_penalty(model_output)
     nll, n_unmasked_samples = categorical_neg_log_likelihood(
-        batch['ys'], output_logits
+        batch['ys'],
+        output_logits,
+        valid_actions_masks=batch.get('valid_actions_masks', None),
     )
     penalty_scale = get_loss_param(loss_param, 'penalty_scale', 1.0)
     avg_nll = nll / n_unmasked_samples
