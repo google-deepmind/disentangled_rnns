@@ -24,7 +24,6 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 
-
 n_steps_per_session = 10
 n_sessions = 3
 batch_size = 1024
@@ -451,6 +450,100 @@ class TestRNNUtils(absltest.TestCase):
             dataset1, dataset_incompatible_n_features
         )
     )
+
+  def test_dataset_categorical_with_action_masks_edge_cases(self):
+    xs = np.zeros((2, 2, 1), dtype=np.float32)
+    masks = np.ones((2, 2, 2), dtype=bool)
+
+    # Float-valued integer targets are accepted by DatasetRNNCategorical.
+    ys_float = np.array([[[0.0], [1.0]], [[1.0], [0.0]]], dtype=np.float32)
+    ds_float = rnn_utils.DatasetRNNCategoricalWithActionMasks(
+        xs=xs, ys=ys_float, valid_actions_masks=masks, n_classes=2
+    )
+    self.assertEqual(ds_float.get_all()['ys'].dtype, np.int32)
+
+    # Arbitrary negative masked sentinel targets (< -n_classes) are allowed.
+    ys_neg = np.array([[[0], [-100]], [[-100], [1]]], dtype=np.int32)
+    ds_neg = rnn_utils.DatasetRNNCategoricalWithActionMasks(
+        xs=xs, ys=ys_neg, valid_actions_masks=masks, n_classes=2
+    )
+    self.assertEqual(ds_neg.n_classes, 2)
+
+    # Non-negative target with False action mask raises ValueError.
+    bad_masks = masks.copy()
+    bad_masks[0, 0, 0] = False
+    with self.assertRaisesRegex(ValueError, 'Valid actions masks must have'):
+      rnn_utils.DatasetRNNCategoricalWithActionMasks(
+          xs=xs,
+          ys=np.array([[[0], [1]], [[1], [0]]], dtype=np.int32),
+          valid_actions_masks=bad_masks,
+          n_classes=2,
+      )
+
+  def test_penalized_categorical_loss_uses_valid_actions_masks(self):
+    xs = np.zeros((4, 2, 1), dtype=np.float32)
+    ys = np.zeros((4, 2, 1), dtype=np.int32)
+    ys[3, :, 0] = -100
+    masks = np.zeros((4, 2, 3), dtype=bool)
+    masks[:3, :, 0] = True
+    masks[:3, :, 1] = True
+    # Masked timestep has all-False action masks; gradients must remain finite.
+
+    ds = rnn_utils.DatasetRNNCategoricalWithActionMasks(
+        xs=xs,
+        ys=ys,
+        valid_actions_masks=masks,
+        batch_mode='single',
+        n_classes=3,
+    )
+
+    class _ConstCore(hk.RNNCore):
+      """Constant-output RNNCore for testing masked categorical losses."""
+
+      def initial_state(self, batch_size):  # pylint: disable=redefined-outer-name
+        return jnp.zeros((batch_size, 1))
+
+      def __call__(self, inputs, prev_state):
+        w = hk.get_parameter('w', shape=(1,), init=jnp.zeros)
+        n_episodes = inputs.shape[0]
+        # Invalid action 2 has a huge logit (+100); penalty is 0.5.
+        out = jnp.broadcast_to(
+            jnp.array([0.0, 0.0, 100.0, 0.5]) + w * 0.0, (n_episodes, 4)
+        )
+        return out, prev_state
+
+    _, _, losses = rnn_utils.train_network(
+        make_network=_ConstCore,
+        training_dataset=ds,
+        validation_dataset=ds,
+        random_key=jax.random.PRNGKey(0),
+        loss='penalized_categorical',
+        loss_param={'penalty_scale': 1.0},
+        n_steps=2,
+        opt=optax.sgd(0.01),
+        report_progress_by='none',
+    )
+    # 6 unmasked samples, 8 total timesteps -> avg_penalty = (8 * 0.5) / 6.
+    expected = float(np.log(2.0) + (8 * 0.5) / 6.0)
+    self.assertAlmostEqual(
+        float(losses['training_loss'][0]), expected, places=4
+    )
+    self.assertAlmostEqual(
+        float(losses['validation_loss'][0]), expected, places=4
+    )
+
+    # normalized_likelihood also supports valid_actions_masks.
+    logits = np.broadcast_to(np.array([0.0, 0.0, 100.0]), (4, 2, 3))
+    normlik = rnn_utils.normalized_likelihood(
+        ys, logits, valid_actions_masks=masks
+    )
+    self.assertAlmostEqual(float(normlik), 0.5, places=4)
+    # Also verify no 0 * -inf NaN when JIT is disabled.
+    with jax.disable_jit():
+      normlik_eager = rnn_utils.normalized_likelihood(
+          ys, logits, valid_actions_masks=masks
+      )
+    self.assertAlmostEqual(float(normlik_eager), 0.5, places=4)
 
 
 if __name__ == '__main__':
